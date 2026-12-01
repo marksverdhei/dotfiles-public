@@ -177,3 +177,9 @@ if [ "$($T show-options -gwv pane-border-status 2>/dev/null)" = "top" ]; then
   P_IDLE="#[fg=$FAINT] #{pane_id} $HEART#[fg=$MUTED]$NAME "
   $T set -g pane-border-format "#{?$STICK,$P_STICK,#{?pane_active,$P_ACTIVE,$P_IDLE}}#[default]"
 fi
+
+# Theme overlay: a theme may ship tmux.conf for richer styling (gradient chips
+# etc.). Sourced last so it wins; it should only set options this script
+# resets above, so the next theme switch restores the default look.
+THEME_TMUX="$HOME/.config/omarchy/current/theme/tmux.conf"
+[ -f "$THEME_TMUX" ] && $T source-file "$THEME_TMUX"

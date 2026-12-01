@@ -1,0 +1,36 @@
+#!/bin/bash
+# clip — copy stdin (or args) to the Wayland clipboard AND toast a desktop
+# notification with a preview, so the human always knows the clipboard changed.
+#
+# Agents: ALWAYS use this instead of raw wl-copy. A silent clipboard write is
+# an invisible state change; the whole point of this wrapper is the toast.
+# The notification is branded with the calling agent's avatar via notify-agent.
+#
+# Usage:
+#   clip "some text"                copy args
+#   some-command | clip             copy stdin
+#   clip -q "text"                  copy without notification (rare; be sure)
+set -uo pipefail
+
+quiet=0
+[[ ${1:-} == "-q" ]] && { quiet=1; shift; }
+
+if [[ $# -gt 0 ]]; then
+  input="$*"
+else
+  input="$(cat)"
+fi
+
+printf '%s' "$input" | wl-copy
+
+if [[ $quiet -eq 0 ]]; then
+  chars=$(printf '%s' "$input" | wc -c)
+  words=$(printf '%s' "$input" | wc -w)
+  preview=$(printf '%s' "$input" | tr '\n' ' ' | cut -c1-140)
+  [[ $chars -gt 140 ]] && preview="$preview…"
+  if command -v notify-agent >/dev/null 2>&1; then
+    notify-agent "📋 Copied to clipboard (${words} words, ${chars} chars)" "$preview" -t 0
+  else
+    notify-send -a clipboard "📋 Copied to clipboard (${words} words, ${chars} chars)" "$preview" -t 0
+  fi
+fi
