@@ -1,6 +1,10 @@
 ---@type ChadrcConfig
 local M = {}
 
+-- Startup theme is pinned to hei regardless of system appearance.
+-- :Theme, :ThemeMid and :ThemeCycle still switch themes for the session.
+local pinned_theme = "hei"
+
 local default_light = "github_light"
 local default_dark = "hei"
 local default_mid = "github_mid"
@@ -21,9 +25,7 @@ end
 local light_theme = validate_theme(os.getenv "NVIM_LIGHT_THEME" or default_light, default_light)
 local dark_theme = validate_theme(os.getenv "NVIM_DARK_THEME" or default_dark, default_dark)
 local mid_theme = validate_theme(os.getenv "NVIM_MID_THEME" or default_mid, default_mid)
-local appearance = (os.getenv "NVIM_APPEARANCE" or os.getenv "SYS_THEME" or "dark"):lower()
-local appearance_theme = ({ light = light_theme, mid = mid_theme, dark = dark_theme })[appearance] or dark_theme
-local primary_theme = validate_theme(os.getenv "NVIM_THEME" or appearance_theme, appearance_theme)
+local primary_theme = validate_theme(os.getenv "NVIM_THEME" or pinned_theme, pinned_theme)
 
 M.appearance_themes = { dark_theme, mid_theme, light_theme }
 
