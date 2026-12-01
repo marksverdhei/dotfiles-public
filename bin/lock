@@ -1,0 +1,3 @@
+#!/bin/bash
+# lock — lock the screen (hyprlock via omarchy-system-lock).
+exec omarchy-system-lock "$@"
