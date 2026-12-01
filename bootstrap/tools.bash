@@ -75,6 +75,48 @@ slink() {
 
 slink_reset() { _slink_count=0; }
 
+# spoint TARGET DEST — install a hyprlang pointer file (`source = TARGET`) at
+# DEST instead of a symlink. Omarchy's refresh/migrations `cp -f` stock files
+# over ~/.config/hypr/*; through a symlink that write lands IN THE REPO. With a
+# pointer only the pointer is lost (repo stays safe), and the next bootstrap
+# (hai-os runs one after every omarchy-update) restores it. Same idea as the
+# tmux pointer in slinks.bash. Only for files Hyprland itself sources.
+spoint() {
+    local target="$1"
+    local dest="$2"
+
+    if [[ ! -f "$target" ]]; then
+        warn "spoint: target does not exist, skipping: $target"
+        return 1
+    fi
+    mkdir -p "$(dirname "$dest")"
+
+    # Never write through an existing link — drop it first.
+    [[ -L "$dest" ]] && rm -f "$dest"
+    if [[ -f "$dest" ]] && ! grep -q '^# dotfiles-managed pointer' "$dest"; then
+        cp -a "$dest" "$dest.bak.$(date +%s)"
+    fi
+    {
+        echo "# dotfiles-managed pointer — real config lives in the repo."
+        echo "# Omarchy may overwrite THIS file (repo stays safe); re-run bootstrap to restore."
+        echo "source = $target"
+    } > "$dest"
+    _slink_count=$((_slink_count + 1))
+}
+
+# release_link DEST — dotfiles no longer owns DEST. If it is still a symlink
+# into the dotfiles tree, replace it with a plain copy of what it pointed at, so
+# nothing changes on screen but the next writer (Omarchy, hai-os) writes a
+# local file instead of the repo.
+release_link() {
+    local dest="$1"
+    [[ -L "$dest" ]] || return 0
+    local real
+    real="$(readlink -f "$dest")"
+    [[ "$real" == "$DOTFILES"/* && -f "$real" ]] || return 0
+    rm -f "$dest" && cp "$real" "$dest"
+}
+
 copy_root () {
     local source="$1"
     local dest="$2"
