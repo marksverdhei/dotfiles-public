@@ -230,4 +230,13 @@ return {
       { "<leader>ss", "<cmd>CloakToggle<cr>", desc = "Toggle secret cloaking" },
     },
   },
+  -- marimo notebooks as `# +` cells. Pre-alpha, so pinned. The kernel worker
+  -- runs via `uv run --with marimo --with pyzmq`; images need snacks.image.
+  {
+    "hermabr/marimo.nvim",
+    commit = "5f2c192",
+    main = "marimo",
+    ft = "python",
+    opts = {},
+  },
 }
