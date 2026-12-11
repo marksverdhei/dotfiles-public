@@ -7,6 +7,10 @@
 # Recalculates monitor positions to prevent overlaps/gaps.
 
 MONITORS_CONF="$HOME/.config/hypr/monitors.conf"
+# Bootstrap installs monitors.conf as a pointer (`source = <repo file>`) — read the real file.
+if grep -q '^# dotfiles-managed pointer' "$MONITORS_CONF" 2>/dev/null; then
+  MONITORS_CONF="$(sed -n 's/^source = //p' "$MONITORS_CONF" | head -1)"
+fi
 MIN=0.50
 MAX=3.00
 
