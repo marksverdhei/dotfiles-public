@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""portal-hotplug-watch — self-heal screen-share portals on Hyprland monitor hotplug.
+
+Listens on Hyprland's .socket2.sock for monitoradded / monitorremoved events,
+debounces bursts, and restarts xdg-desktop-portal-hyprland + xdg-desktop-portal
+when no live PipeWire screencast stream is running.
+
+If a live screencast stream IS running (e.g. active Discord/OBS Go Live),
+writes a pending marker ($XDG_STATE_HOME/portal-watchdog/hotplug-pending) so
+portal-watchdog performs the restart once the stream ends, avoiding cutting
+a live stream.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEBOUNCE_SEC = 2.5
+MIN_RESTART_INTERVAL_SEC = 10.0
+RECONNECT_DELAY_SEC = 2.0
+
+MONITOR_EVENT_PREFIXES = (
+    "monitoradded>>",
+    "monitoraddedv2>>",
+    "monitorremoved>>",
+    "monitorremovedv2>>",
+)
+
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "portal-watchdog"
+PENDING_FILE = STATE_DIR / "hotplug-pending"
+WATCHDOG_BIN = Path.home() / ".local/bin/portal-watchdog"
+
+running = True
+
+
+def log(msg: str) -> None:
+    print(f"[portal-hotplug-watch] {msg}", flush=True)
+
+
+def handle_sig(signum: int, _frame: object) -> None:
+    global running
+    running = False
+
+
+def find_hypr_socket2() -> str | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        candidate = f"{runtime}/hypr/{sig}/.socket2.sock"
+        if os.path.exists(candidate):
+            return candidate
+    matches = sorted(glob.glob(f"{runtime}/hypr/*/.socket2.sock"), key=os.path.getmtime, reverse=True)
+    return matches[0] if matches else None
+
+
+def live_screencast_count() -> int:
+    try:
+        out = subprocess.check_output(["pw-dump"], stderr=subprocess.DEVNULL, timeout=5)
+        objs = json.loads(out)
+    except Exception:
+        # Unparseable pw-dump -> assume live to avoid killing a stream.
+        return 1
+    n = 0
+    for o in objs:
+        info = o.get("info") or {}
+        props = info.get("props") or {}
+        mc = (props.get("media.class") or "").lower()
+        name = ((props.get("node.name") or "") + " " + (props.get("node.description") or "")).lower()
+        if (
+            info.get("state") == "running"
+            and "v4l2" not in name
+            and ("video/source" in mc or "xdph" in name or "screencast" in name)
+        ):
+            n += 1
+    return n
+
+
+def run_probe(context: str) -> None:
+    if not WATCHDOG_BIN.exists():
+        return
+    try:
+        res = subprocess.run(
+            [str(WATCHDOG_BIN), "--probe-only"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        summary = (res.stdout or res.stderr).strip().splitlines()
+        line = summary[-1] if summary else f"rc={res.returncode}"
+        log(f"health probe ({context}): rc={res.returncode} {line}")
+    except Exception as exc:
+        log(f"health probe ({context}) failed: {exc}")
+
+
+def handle_hotplug_burst(events: list[str], last_restart_ts: float) -> float:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    summary = ", ".join(events[:6]) + (f" (+{len(events) - 6} more)" if len(events) > 6 else "")
+    live = live_screencast_count()
+    if live > 0:
+        PENDING_FILE.write_text(f"{int(time.time())} {summary}\n")
+        log(f"hotplug [{summary}] with {live} live screencast node(s) — deferred restart to portal-watchdog")
+        run_probe("post-hotplug-deferred")
+        return last_restart_ts
+
+    now = time.monotonic()
+    if now - last_restart_ts < MIN_RESTART_INTERVAL_SEC:
+        PENDING_FILE.write_text(f"{int(time.time())} rate-limited {summary}\n")
+        log(f"hotplug [{summary}] within rate-limit window — marked pending for portal-watchdog")
+        return last_restart_ts
+
+    PENDING_FILE.unlink(missing_ok=True)
+    log(f"hotplug [{summary}], no live stream — restarting xdg-desktop-portal-hyprland and xdg-desktop-portal")
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "restart", "xdg-desktop-portal-hyprland", "xdg-desktop-portal"],
+            check=False,
+            timeout=20,
+        )
+    except Exception as exc:
+        log(f"portal restart error: {exc}")
+        return time.monotonic()
+
+    time.sleep(1.5)
+    run_probe("post-hotplug-restart")
+    return time.monotonic()
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    last_restart_ts = 0.0
+    while running:
+        sock_path = find_hypr_socket2()
+        if not sock_path:
+            log("Hyprland .socket2.sock not found — retrying")
+            time.sleep(RECONNECT_DELAY_SEC)
+            continue
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(sock_path)
+            sock.setblocking(False)
+            log(f"connected to {sock_path}")
+        except OSError as exc:
+            log(f"failed to connect to {sock_path}: {exc}")
+            sock.close()
+            time.sleep(RECONNECT_DELAY_SEC)
+            continue
+
+        buf = ""
+        pending_events: list[str] = []
+        deadline: float | None = None
+
+        try:
+            while running:
+                timeout = 1.0
+                if deadline is not None:
+                    timeout = max(0.05, min(1.0, deadline - time.monotonic()))
+                rlist, _, _ = select.select([sock], [], [], timeout)
+
+                if rlist:
+                    try:
+                        chunk = sock.recv(4096)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        log("Hyprland event socket closed — reconnecting")
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith(MONITOR_EVENT_PREFIXES):
+                            pending_events.append(line.strip())
+                            deadline = time.monotonic() + DEBOUNCE_SEC
+
+                if deadline is not None and time.monotonic() >= deadline:
+                    events = pending_events
+                    pending_events = []
+                    deadline = None
+                    if events:
+                        last_restart_ts = handle_hotplug_burst(events, last_restart_ts)
+        finally:
+            sock.close()
+
+        if running:
+            time.sleep(RECONNECT_DELAY_SEC)
+
+    log("shutting down")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

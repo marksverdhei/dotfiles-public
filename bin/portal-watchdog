@@ -1,40 +1,53 @@
 #!/usr/bin/env bash
-# portal-watchdog — self-heal xdg-desktop-portal-hyprland screencast wedge.
+# portal-watchdog — self-heal xdg-desktop-portal-hyprland screencast & picker health.
 #
-# xdph leaks ScreenCast sessions: one Discord/Chromium "Go Live" spawns many
-# sessions (all persist_mode 0), and on a long-lived xdph their teardown fails
-# with "Failed to close session implementation: Timeout was reached" in the
-# portal FRONTEND's journal (2026-08-08: 11 timeouts in one 7-min window on a
-# 6h55m-old xdph; its toplevel lock counter climbed 1->4->5 and never came
-# back). Screen pickers then wedge until BOTH portal services restart. The
-# leak mechanism is untouched upstream; this watchdog clears the wedge.
+# Checks:
+# 1. Service & D-Bus responsiveness (org.freedesktop.portal.Desktop and
+#    org.freedesktop.impl.portal.desktop.hyprland Peer.Ping within 3s) — catches
+#    dead, crashed, or wedged portal daemons.
+# 2. Frontend journal close-timeout signature ("Failed to close session
+#    implementation") via journal cursor — catches xdph session/lock leaks.
+# 3. Deferred monitor hotplug marker ($STATE_DIR/hotplug-pending) written by
+#    portal-hotplug-watch when a hotplug occurred during a live stream.
+# 4. Headless picker output/layout probe (`hyprland-preview-share-picker probe`)
+#    compared against active (non-disabled) `hyprctl monitors -j` outputs —
+#    catches blank/off-screen pickers, missing outputs, or broken picker binaries.
+# 5. Orphaned/stuck picker processes (>10 min old).
 #
-# Detection: new frontend journal lines with the close-timeout signature,
-# tracked via a journal cursor so old incidents never re-trigger.
-# Safety: never restarts while a screencast node is running — killing a live
-# stream is worse than the wedge. Wedged AND streaming -> log, retry next tick.
-# Runs from portal-watchdog.timer every 60s; journal tag: portal-watchdog.
+# Safety: never restarts active portals while a PipeWire screencast node is
+# running — killing a live stream is worse than deferring recovery by 60s.
+#
+# Usage:
+#   portal-watchdog              # normal watchdog run (from portal-watchdog.timer)
+#   portal-watchdog --probe-only # check health and print summary; do not restart
+#   portal-watchdog --check      # alias for --probe-only
+
+set -u
+
+PROBE_ONLY=0
+case "${1:-}" in
+    --probe-only|--check) PROBE_ONLY=1 ;;
+    "") ;;
+    *) echo "usage: portal-watchdog [--probe-only|--check]" >&2; exit 2 ;;
+esac
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/portal-watchdog"
 CURSOR="$STATE_DIR/journal.cursor"
+PENDING_FILE="$STATE_DIR/hotplug-pending"
 SIG="Failed to close session implementation"
+PICKER_BIN="${HOME}/.local/bin/hyprland-preview-share-picker"
+TRANSFORM_BIN="${HOME}/.local/libexec/xdg-desktop-portal-hyprland-transform"
 mkdir -p "$STATE_DIR"
 
-# First run: swallow history up to the newest entry, act only on later lines.
-if [[ ! -f "$CURSOR" ]]; then
-    journalctl --user -u xdg-desktop-portal.service -n 1 -o cat \
-        --cursor-file="$CURSOR" >/dev/null 2>&1
-    logger -t portal-watchdog "cursor initialized"
-    exit 0
-fi
+log() {
+    command -v logger >/dev/null 2>&1 && logger -t portal-watchdog "$*"
+    if [[ "$PROBE_ONLY" -eq 1 || -t 1 ]]; then
+        printf '[portal-watchdog] %s\n' "$*"
+    fi
+}
 
-hits=$(journalctl --user -u xdg-desktop-portal.service -o cat \
-        --cursor-file="$CURSOR" 2>/dev/null | grep -c "$SIG")
-[[ "$hits" -eq 0 ]] && exit 0
-
-# Anything that looks like a live screencast producer? (Cameras are v4l2 and
-# excluded; this box has none anyway.) pw-dump unparsable -> assume live.
-live=$(pw-dump 2>/dev/null | python3 -c '
+live_screencast_count() {
+    pw-dump 2>/dev/null | python3 -c '
 import json, sys
 try:
     objs = json.load(sys.stdin)
@@ -50,18 +63,161 @@ for o in objs:
     if info.get("state") == "running" and "v4l2" not in name \
        and ("video/source" in mc or "xdph" in name or "screencast" in name):
         n += 1
-print(n)')
+print(n)'
+}
 
-if [[ "$live" != "0" ]]; then
-    logger -t portal-watchdog "leak signature x$hits but $live live screencast node(s) — deferring restart"
+dbus_ping() {
+    local dest="$1"
+    gdbus call --session --timeout 3 \
+        --dest "$dest" \
+        --object-path /org/freedesktop/portal/desktop \
+        --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1
+}
+
+check_picker_probe() {
+    local hypr_json probe_json
+    hypr_json=$(hyprctl monitors -j 2>/dev/null) || {
+        echo "hyprctl-unavailable"
+        return 0
+    }
+    probe_json=$(timeout 5 "$PICKER_BIN" probe 2>/dev/null) || {
+        echo "picker-probe-failed"
+        return 1
+    }
+    python3 - "$hypr_json" "$probe_json" <<'PY'
+import json, sys
+try:
+    hypr = json.loads(sys.argv[1])
+    probe = json.loads(sys.argv[2])
+except Exception as e:
+    print(f"json-error:{e}")
+    raise SystemExit(1)
+
+expected = sorted(m["name"] for m in hypr if not m.get("disabled", False))
+found_items = probe.get("outputs") or []
+found = sorted(o["name"] for o in found_items)
+out_of_bounds = [o["name"] for o in found_items if not o.get("in_bounds", False)]
+
+if not expected:
+    print("ok:no-active-monitors")
+    raise SystemExit(0)
+if not probe.get("ok") or out_of_bounds:
+    print(f"layout-out-of-bounds:{','.join(out_of_bounds)} area={probe.get('area')}")
+    raise SystemExit(1)
+missing = sorted(set(expected) - set(found))
+if missing:
+    print(f"missing-outputs:{','.join(missing)} found={','.join(found)}")
+    raise SystemExit(1)
+print(f"ok:outputs={','.join(found)} area={probe.get('area')}")
+PY
+}
+
+check_transform_binary() {
+    if [[ -x "$TRANSFORM_BIN" ]]; then
+        if ldd "$TRANSFORM_BIN" 2>/dev/null | grep -q "not found"; then
+            echo "missing-shared-lib"
+            return 1
+        fi
+    fi
+    echo "ok"
+    return 0
+}
+
+# Reap any share-picker stuck open >10 minutes (wedged/orphaned picker blocks xdph).
+reap_stuck_pickers() {
+    local pid etime
+    while read -r pid etime; do
+        [[ -z "$pid" ]] && continue
+        if [[ "$etime" -gt 600 ]]; then
+            log "killing stuck share-picker pid=$pid elapsed=${etime}s"
+            kill "$pid" 2>/dev/null || true
+        fi
+    done < <(ps -eo pid=,etimes=,comm= | awk '$3 ~ /^hyprland-(previ|share)/ {print $1, $2}')
+}
+
+restart_portals() {
+    local reason="$1"
+    local force="${2:-0}"
+
+    if [[ "$force" -eq 0 ]]; then
+        local live
+        live=$(live_screencast_count)
+        if [[ "$live" != "0" ]]; then
+            log "$reason — $live live screencast node(s) active, deferring restart"
+            return 0
+        fi
+    fi
+
+    rm -f "$PENDING_FILE"
+    log "$reason — restarting portal services"
+    systemctl --user restart xdg-desktop-portal-hyprland xdg-desktop-portal
+    sleep 2
+    if systemctl --user is-active -q xdg-desktop-portal xdg-desktop-portal-hyprland \
+       && dbus_ping org.freedesktop.portal.Desktop \
+       && dbus_ping org.freedesktop.impl.portal.desktop.hyprland; then
+        local p_status
+        p_status=$(check_picker_probe)
+        log "recovered — portals active & responsive ($p_status)"
+    else
+        local t_status
+        t_status=$(check_transform_binary)
+        log "portal restart did NOT come back clean (transform_bin=$t_status) — manual attention needed"
+    fi
+}
+
+# --- Run checks ---
+
+xdp_active=0; systemctl --user is-active -q xdg-desktop-portal && xdp_active=1
+xdph_active=0; systemctl --user is-active -q xdg-desktop-portal-hyprland && xdph_active=1
+xdp_ping=0; dbus_ping org.freedesktop.portal.Desktop && xdp_ping=1
+xdph_ping=0; dbus_ping org.freedesktop.impl.portal.desktop.hyprland && xdph_ping=1
+picker_status=$(check_picker_probe); picker_rc=$?
+transform_status=$(check_transform_binary); transform_rc=$?
+
+if [[ "$PROBE_ONLY" -eq 1 ]]; then
+    log "services=(xdp:$xdp_active xdph:$xdph_active) dbus=(xdp:$xdp_ping xdph:$xdph_ping) transform=$transform_status picker=$picker_status"
+    if [[ "$xdp_active" -eq 1 && "$xdph_active" -eq 1 && "$xdp_ping" -eq 1 && "$xdph_ping" -eq 1 && "$picker_rc" -eq 0 && "$transform_rc" -eq 0 ]]; then
+        exit 0
+    fi
+    exit 1
+fi
+
+reap_stuck_pickers
+
+# 1. Dead or failed portal service -> restart immediately (no live stream possible from dead xdph).
+if [[ "$xdp_active" -eq 0 || "$xdph_active" -eq 0 ]]; then
+    restart_portals "portal service inactive (xdp=$xdp_active xdph=$xdph_active transform=$transform_status)" 1
     exit 0
 fi
 
-logger -t portal-watchdog "xdph session-close timeouts x$hits, no live stream — restarting portal services"
-systemctl --user restart xdg-desktop-portal-hyprland xdg-desktop-portal
-sleep 2
-if systemctl --user is-active -q xdg-desktop-portal xdg-desktop-portal-hyprland; then
-    logger -t portal-watchdog "recovered — portals restarted clean"
-else
-    logger -t portal-watchdog "portal restart did NOT come back clean — manual attention needed"
+# 2. Wedged portal (active unit but D-Bus Peer.Ping timed out).
+if [[ "$xdp_ping" -eq 0 || "$xdph_ping" -eq 0 ]]; then
+    restart_portals "portal D-Bus ping failed (xdp=$xdp_ping xdph=$xdph_ping)" 0
+    exit 0
 fi
+
+# 3. Picker probe failed (missing outputs or layout out of bounds).
+if [[ "$picker_rc" -ne 0 ]]; then
+    log "picker health check FAILED: $picker_status"
+fi
+
+# 4. Deferred hotplug restart (queued while a stream was live).
+if [[ -f "$PENDING_FILE" ]]; then
+    reason=$(cat "$PENDING_FILE" 2>/dev/null || echo "monitor-hotplug")
+    restart_portals "deferred monitor hotplug ($reason)" 0
+    exit 0
+fi
+
+# 5. Session-close timeout leak signature in frontend journal.
+if [[ ! -f "$CURSOR" ]]; then
+    journalctl --user -u xdg-desktop-portal.service -n 1 -o cat \
+        --cursor-file="$CURSOR" >/dev/null 2>&1
+    log "cursor initialized"
+    exit 0
+fi
+
+hits=$(journalctl --user -u xdg-desktop-portal.service -o cat \
+        --cursor-file="$CURSOR" 2>/dev/null | grep -c "$SIG" || true)
+[[ "${hits:-0}" -eq 0 ]] && exit 0
+
+restart_portals "xdph session-close timeouts x$hits" 0
